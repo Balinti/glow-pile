@@ -1,0 +1,461 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Glow Pile - Free HTML5 Game</title>
+<meta name="description" content="Play Glow Pile - Stack tumbling ember orbs as the screen zooms out to reveal your teetering sunset skyline.">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<meta property="og:title" content="Glow Pile - Free HTML5 Game">
+<meta property="og:description" content="Stack ember orbs with perfect timing. HOT DROP for 2x score!">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://balinti.github.io/glow-pile/">
+<meta name="theme-color" content="#1a0a00">
+<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%;
+    background: #0d0500;
+    display: flex; justify-content: center; align-items: center;
+    overflow: hidden;
+    font-family: 'Segoe UI', sans-serif;
+  }
+  #wrap {
+    position: relative;
+    width: 100%; max-width: 420px;
+    height: 100%; max-height: 750px;
+  }
+  canvas {
+    display: block;
+    width: 100%; height: 100%;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const wrap = document.getElementById('wrap');
+
+let W, H, DPR;
+function resize() {
+  DPR = window.devicePixelRatio || 1;
+  const rect = wrap.getBoundingClientRect();
+  W = rect.width; H = rect.height;
+  canvas.width = W * DPR;
+  canvas.height = H * DPR;
+  ctx.scale(DPR, DPR);
+}
+resize();
+window.addEventListener('resize', () => { resize(); });
+
+// ─── Constants ───────────────────────────────────────────────
+const ORB_H = 26;          // visual height of each stacked orb
+const BASE_ORB_W = 260;    // starting orb width
+const MIN_ORB_W = 30;
+const SLIDER_SPEED_BASE = 3.2;
+const PULSE_PERIOD = 1200; // ms
+const HOT_THRESHOLD = 0.7; // glow > this = HOT DROP
+
+// ─── State ───────────────────────────────────────────────────
+let state = 'start';
+let score, best, inferno, stack, slider, particles, shakeFrames, hue, camY;
+
+function getBest() { return parseInt(localStorage.getItem('glowpile_best') || '0'); }
+function setBest(v) { localStorage.setItem('glowpile_best', v); }
+
+function initGame() {
+  score = 0;
+  inferno = 0;
+  hue = 20;
+  shakeFrames = 0;
+  particles = [];
+  camY = 0;
+
+  // Stack: array of {x, w, y, fused, coronaHue}
+  // bottom platform
+  stack = [{ x: W / 2 - BASE_ORB_W / 2, w: BASE_ORB_W, y: H - ORB_H * 2, fused: false }];
+
+  spawnSlider();
+}
+
+function spawnSlider() {
+  const top = stack[stack.length - 1];
+  const prevW = top.w;
+  const newW = Math.max(MIN_ORB_W, prevW - (score > 0 ? rnd(2, 8) : 0));
+  slider = {
+    x: 0,
+    w: newW,
+    dir: 1,
+    speed: SLIDER_SPEED_BASE + score * 0.07,
+    pulseT: performance.now(),
+    dropped: false
+  };
+  best = getBest();
+}
+
+function rnd(a, b) { return a + Math.random() * (b - a); }
+
+// ─── Pulse ───────────────────────────────────────────────────
+function getPulse(t) {
+  const elapsed = (t - slider.pulseT) % PULSE_PERIOD;
+  // sine wave 0→1→0
+  return (Math.sin((elapsed / PULSE_PERIOD) * Math.PI * 2 - Math.PI / 2) + 1) / 2;
+}
+
+// ─── Particles ───────────────────────────────────────────────
+function spawnParticles(cx, cy, color, count, speed) {
+  for (let i = 0; i < count; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const s = rnd(speed * 0.4, speed);
+    particles.push({ x: cx, y: cy, vx: Math.cos(a) * s, vy: Math.sin(a) * s,
+      life: 1, decay: rnd(0.02, 0.05), r: rnd(2, 5), color });
+  }
+}
+
+function spawnDebris(x, w, y, dir) {
+  // overhang falls away
+  const cx = dir > 0 ? x + w / 2 : x + w / 2;
+  for (let i = 0; i < 8; i++) {
+    particles.push({
+      x: cx, y: y - ORB_H / 2,
+      vx: dir * rnd(1, 4) + rnd(-1, 1),
+      vy: rnd(-3, 0),
+      life: 1, decay: rnd(0.015, 0.035),
+      r: rnd(3, 8),
+      color: `hsl(${hue + rnd(-15, 15)},90%,60%)`,
+      gravity: true
+    });
+  }
+}
+
+// ─── Drop Logic ───────────────────────────────────────────────
+function drop() {
+  if (slider.dropped) return;
+  slider.dropped = true;
+
+  const top = stack[stack.length - 1];
+  const sl = slider.x;
+  const sw = slider.w;
+  const tx = top.x;
+  const tw = top.w;
+
+  // Intersection
+  const ix = Math.max(sl, tx);
+  const ix2 = Math.min(sl + sw, tx + tw);
+  const iw = ix2 - ix;
+
+  if (iw <= 0) {
+    // total miss
+    triggerGameOver();
+    return;
+  }
+
+  const newY = top.y - ORB_H;
+  const pulse = getPulse(performance.now());
+  const isHot = pulse >= HOT_THRESHOLD;
+
+  // Overhang removal
+  const leftOver = ix - sl;   // extra on left
+  const rightOver = (sl + sw) - ix2; // extra on right
+  if (leftOver > 2) spawnDebris(sl, leftOver, newY, -1);
+  if (rightOver > 2) spawnDebris(ix2, rightOver, newY, 1);
+
+  const newOrb = { x: ix, w: iw, y: newY, fused: isHot, coronaHue: hue };
+  stack.push(newOrb);
+
+  // Score
+  if (isHot) {
+    score += 2;
+    inferno++;
+    spawnParticles(ix + iw / 2, newY - ORB_H / 2, `hsl(${hue},100%,70%)`, 20, 6);
+  } else {
+    score += 1;
+    inferno = 0;
+    spawnParticles(ix + iw / 2, newY - ORB_H / 2, `hsl(${hue},80%,55%)`, 10, 3);
+  }
+
+  if (score > best) { best = score; setBest(score); }
+  hue = (hue + 12) % 360;
+
+  // Camera pan up
+  const targetCam = Math.max(0, stack.length * ORB_H - H * 0.55);
+  camY = targetCam;
+
+  spawnSlider();
+}
+
+function triggerGameOver() {
+  shakeFrames = 22;
+  spawnParticles(W / 2, H / 2, '#ff4400', 30, 8);
+  if (score > best) { best = score; setBest(score); }
+  setTimeout(() => { state = 'gameover'; }, 600);
+}
+
+// ─── Input ────────────────────────────────────────────────────
+function handleInput() {
+  if (state === 'start') { state = 'playing'; initGame(); }
+  else if (state === 'playing') { drop(); }
+  else if (state === 'gameover') { state = 'playing'; initGame(); }
+}
+
+canvas.addEventListener('pointerdown', handleInput);
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'Enter') handleInput();
+});
+
+// ─── Draw Helpers ─────────────────────────────────────────────
+function drawOrb(x, y, w, fused, coronaHue, alpha) {
+  const cx = x + w / 2;
+  const cy = y - ORB_H / 2;
+  const rx = w / 2;
+  const ry = ORB_H / 2;
+
+  ctx.save();
+  ctx.globalAlpha = alpha !== undefined ? alpha : 1;
+
+  if (fused) {
+    // corona glow
+    const grd = ctx.createRadialGradient(cx, cy, rx * 0.5, cx, cy, rx * 1.6);
+    grd.addColorStop(0, `hsla(${coronaHue},100%,70%,0.4)`);
+    grd.addColorStop(1, `hsla(${coronaHue},100%,50%,0)`);
+    ctx.fillStyle = grd;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, rx * 1.6, ry * 1.6, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Body gradient
+  const bg = ctx.createLinearGradient(cx, cy - ry, cx, cy + ry);
+  bg.addColorStop(0, `hsl(${coronaHue || hue},85%,70%)`);
+  bg.addColorStop(1, `hsl(${coronaHue || hue},90%,35%)`);
+  ctx.fillStyle = bg;
+  ctx.beginPath();
+  ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Rim
+  ctx.strokeStyle = `hsl(${coronaHue || hue},100%,80%)`;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+function drawSlider(t) {
+  const pulse = getPulse(t);
+  const isHot = pulse >= HOT_THRESHOLD;
+  const glow = pulse;
+  const cx = slider.x + slider.w / 2;
+  const cy = stack[stack.length - 1].y - ORB_H * 1.6 - ORB_H / 2;
+
+  ctx.save();
+
+  // Outer glow ring
+  if (glow > 0.3) {
+    const gr = ctx.createRadialGradient(cx, cy, slider.w * 0.3, cx, cy, slider.w * (0.8 + glow * 0.6));
+    gr.addColorStop(0, `hsla(${hue},100%,70%,${glow * 0.5})`);
+    gr.addColorStop(1, `hsla(${hue},100%,50%,0)`);
+    ctx.fillStyle = gr;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, slider.w * (0.8 + glow * 0.6), ORB_H * (1 + glow * 0.4), 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Body
+  const bg = ctx.createLinearGradient(cx, cy - ORB_H, cx, cy + ORB_H);
+  const lightness = 45 + glow * 35;
+  bg.addColorStop(0, `hsl(${hue},90%,${lightness + 20}%)`);
+  bg.addColorStop(1, `hsl(${hue},90%,${lightness}%)`);
+  ctx.fillStyle = bg;
+  ctx.beginPath();
+  ctx.ellipse(cx, cy, slider.w / 2, ORB_H / 2, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Rim brightness based on pulse
+  ctx.strokeStyle = isHot ? `hsl(${hue},100%,95%)` : `hsl(${hue},80%,70%)`;
+  ctx.lineWidth = isHot ? 2.5 : 1.5;
+  ctx.stroke();
+
+  // HOT indicator
+  if (isHot) {
+    ctx.fillStyle = `rgba(255,220,100,${(glow - 0.7) * 3})`;
+    ctx.font = `bold ${12 + glow * 4}px sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.fillText('HOT', cx, cy + ORB_H + 14);
+  }
+
+  ctx.restore();
+}
+
+// ─── Screens ──────────────────────────────────────────────────
+function drawStart() {
+  // bg
+  const gr = ctx.createRadialGradient(W/2, H/2, 0, W/2, H/2, H*0.8);
+  gr.addColorStop(0, '#2a0a00');
+  gr.addColorStop(1, '#0d0500');
+  ctx.fillStyle = gr;
+  ctx.fillRect(0, 0, W, H);
+
+  // Title
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ff8844';
+  ctx.font = 'bold 52px sans-serif';
+  ctx.shadowColor = '#ff4400';
+  ctx.shadowBlur = 24;
+  ctx.fillText('GLOW', W/2, H*0.35);
+  ctx.fillStyle = '#ffcc44';
+  ctx.shadowColor = '#ffaa00';
+  ctx.fillText('PILE', W/2, H*0.35 + 58);
+  ctx.restore();
+
+  // subtitle
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(255,180,80,0.7)';
+  ctx.font = '16px sans-serif';
+  ctx.fillText('Stack. Time. Ignite.', W/2, H*0.35 + 100);
+  ctx.restore();
+
+  // Tap prompt pulse
+  const pulse = (Math.sin(performance.now() / 400) + 1) / 2;
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.fillStyle = `rgba(255,200,100,${0.5 + pulse * 0.5})`;
+  ctx.font = 'bold 20px sans-serif';
+  ctx.fillText('Tap to Start', W/2, H*0.7);
+  ctx.restore();
+
+  // HOT tip
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(255,120,40,0.6)';
+  ctx.font = '13px sans-serif';
+  ctx.fillText('Drop at peak glow for HOT DROP 2×', W/2, H*0.77);
+  ctx.restore();
+}
+
+function drawGameOver() {
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,0,0,0.7)';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ff6622';
+  ctx.font = 'bold 38px sans-serif';
+  ctx.shadowColor = '#ff3300';
+  ctx.shadowBlur = 18;
+  ctx.fillText('GAME OVER', W/2, H*0.38);
+
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#ffcc44';
+  ctx.font = 'bold 56px sans-serif';
+  ctx.fillText(score, W/2, H*0.5);
+
+  ctx.fillStyle = 'rgba(255,180,80,0.7)';
+  ctx.font = '18px sans-serif';
+  ctx.fillText(`Best: ${best}`, W/2, H*0.58);
+
+  const pulse = (Math.sin(performance.now() / 400) + 1) / 2;
+  ctx.fillStyle = `rgba(255,200,100,${0.5 + pulse * 0.5})`;
+  ctx.font = 'bold 20px sans-serif';
+  ctx.fillText('Tap to Retry', W/2, H*0.68);
+  ctx.restore();
+}
+
+// ─── Main Loop ────────────────────────────────────────────────
+let last = 0;
+function loop(ts) {
+  requestAnimationFrame(loop);
+  const dt = Math.min(ts - last, 50);
+  last = ts;
+
+  ctx.clearRect(0, 0, W, H);
+
+  if (state === 'start') {
+    drawStart();
+    return;
+  }
+
+  // BG
+  const bgGr = ctx.createLinearGradient(0, 0, 0, H);
+  bgGr.addColorStop(0, `hsl(${(hue + 200) % 360},30%,6%)`);
+  bgGr.addColorStop(1, '#0d0500');
+  ctx.fillStyle = bgGr;
+  ctx.fillRect(0, 0, W, H);
+
+  // Camera + shake
+  let sx = 0, sy = 0;
+  if (shakeFrames > 0) {
+    sx = (Math.random() - 0.5) * 10;
+    sy = (Math.random() - 0.5) * 10;
+    shakeFrames--;
+  }
+
+  ctx.save();
+  ctx.translate(sx, sy - camY);
+
+  // Draw stack
+  for (let i = 0; i < stack.length; i++) {
+    const orb = stack[i];
+    drawOrb(orb.x, orb.y + camY, orb.w, orb.fused, orb.coronaHue);
+  }
+
+  // Slider
+  if (state === 'playing' && !slider.dropped) {
+    slider.x += slider.dir * slider.speed;
+    if (slider.x + slider.w > W) { slider.x = W - slider.w; slider.dir = -1; }
+    if (slider.x < 0) { slider.x = 0; slider.dir = 1; }
+    drawSlider(ts);
+  }
+
+  ctx.restore();
+
+  // Particles (screen space)
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx;
+    p.y += p.vy;
+    if (p.gravity) p.vy += 0.25;
+    p.life -= p.decay;
+    if (p.life <= 0) { particles.splice(i, 1); continue; }
+    ctx.save();
+    ctx.globalAlpha = p.life;
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y + (p.gravity ? 0 : 0), p.r * p.life, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // HUD
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffcc44';
+  ctx.font = 'bold 36px sans-serif';
+  ctx.shadowColor = `hsl(${hue},100%,50%)`;
+  ctx.shadowBlur = 10;
+  ctx.fillText(score, W / 2, 52);
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = 'rgba(255,200,100,0.5)';
+  ctx.font = '14px sans-serif';
+  ctx.fillText(`Best: ${best}`, W / 2, 72);
+
+  if (inferno > 1) {
+    ctx.fillStyle = `hsl(${hue},100%,65%)`;
+    ctx.font = `bold ${14 + Math.min(inferno, 6)}px sans-serif`;
+    ctx.fillText(`🔥 INFERNO ×${inferno}`, W / 2, 92);
+  }
+  ctx.restore();
+
+  if (state === 'gameover') drawGameOver();
+}
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
